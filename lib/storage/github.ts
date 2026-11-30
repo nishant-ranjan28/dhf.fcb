@@ -10,6 +10,14 @@ import { createHash } from "node:crypto";
 const API_ROOT = "https://api.github.com";
 const STORE_DIR = "data/store";
 const CACHE_TTL_MS = 10_000;
+/**
+ * A failing key must not fire a fresh Contents API request (with its 15s
+ * timeout) on every page view during an outage — that was a measurable
+ * source of error-driven CPU. Cache the failure message briefly and rethrow
+ * it locally until the window expires. Successful writes clear it early.
+ */
+const FAILURE_CACHE_TTL_MS = 30_000;
+const failureCache = new Map<string, { message: string; at: number }>();
 
 export interface StoredDoc<T = unknown> {
   value: T;
@@ -94,7 +102,12 @@ async function api<T>(
 export function githubDocStore(): GithubDocStore {
   return {
     async get<T>(key: string): Promise<StoredDoc<T> | null> {
-      const hit = cache.get(cacheKey(key));
+      const ck = cacheKey(key);
+      const failure = failureCache.get(ck);
+      if (failure && Date.now() - failure.at < FAILURE_CACHE_TTL_MS) {
+        throw new Error(failure.message);
+      }
+      const hit = cache.get(ck);
       if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
         return hit.doc.expiresAt && hit.doc.expiresAt <= Date.now()
           ? null
@@ -105,17 +118,21 @@ export function githubDocStore(): GithubDocStore {
         `${path}?ref=main`,
       );
       if (status === 404) {
-        cache.delete(cacheKey(key));
+        cache.delete(ck);
+        failureCache.delete(ck);
         return null;
       }
       if (status !== 200 || !body?.content) {
-        throw new Error(`GitHub store read failed for ${key}: HTTP ${status}`);
+        const message = `GitHub store read failed for ${key}: HTTP ${status}`;
+        failureCache.set(ck, { message, at: Date.now() });
+        throw new Error(message);
       }
       const doc = JSON.parse(
         Buffer.from(body.content.replace(/\s/g, ""), "base64").toString("utf8"),
       ) as StoredDoc<T>;
       if (doc.expiresAt && doc.expiresAt <= Date.now()) return null;
-      cache.set(cacheKey(key), { doc: doc as StoredDoc, at: Date.now() });
+      cache.set(ck, { doc: doc as StoredDoc, at: Date.now() });
+      failureCache.delete(ck);
       return doc;
     },
 
@@ -137,6 +154,7 @@ export function githubDocStore(): GithubDocStore {
         });
         if (res.status === 200 || res.status === 201) {
           cache.set(cacheKey(key), { doc: doc as StoredDoc, at: Date.now() });
+          failureCache.delete(cacheKey(key));
           return;
         }
         if (res.status !== 409 && res.status !== 422) {

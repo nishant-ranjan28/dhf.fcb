@@ -12,7 +12,8 @@ export const maxDuration = 300;
 // the last subscriber leaves OR the match reaches FT.
 //
 // Why: per-connection setTimeout would N-multiply upstream calls. With this
-// pattern N viewers on the same match cost 1 upstream poll every 30s.
+// pattern N viewers on the same match cost 1 upstream poll at the adaptive
+// interval above.
 interface SlugLoop {
   subscribers: Set<(m: Match) => void>;
   latest: Match | null;
@@ -21,7 +22,17 @@ interface SlugLoop {
 }
 
 const loops = new Map<string, SlugLoop>();
-const POLL_MS = 30_000;
+// `getAllMatches()` — the upstream for every tick — is cached for
+// env.listTtlSeconds (60s). A 30s poll therefore woke the function twice as
+// often as the data could possibly change. Live matches now poll at 60s;
+// scheduled matches at 2 minutes (only kickoff matters before the game).
+// The shared-per-slug, subscriber-deduped behaviour is unchanged.
+const LIVE_POLL_MS = 60_000;
+const IDLE_POLL_MS = 120_000;
+
+function pollMsFor(status: Match["status"] | undefined): number {
+  return status === "LIVE" || status === "HT" ? LIVE_POLL_MS : IDLE_POLL_MS;
+}
 
 async function pollOnce(slug: string): Promise<void> {
   const loop = loops.get(slug);
@@ -39,7 +50,7 @@ async function pollOnce(slug: string): Promise<void> {
     // ignore, retry next tick
   }
   if (!loop.finished && loop.subscribers.size > 0) {
-    loop.timer = setTimeout(() => pollOnce(slug), POLL_MS);
+    loop.timer = setTimeout(() => pollOnce(slug), pollMsFor(loop.latest?.status));
   } else {
     loop.timer = null;
   }
@@ -88,13 +99,13 @@ export async function GET(req: Request) {
       const loop = ensureLoop(slug);
       loop.subscribers.add(send);
       // Bootstrap: emit the cached value if we have one, otherwise the slug
-      // we just resolved. Either way the client never waits 30s for first paint.
+      // we just resolved. Either way the client never waits for the first tick.
       send(loop.latest ?? initial);
 
       // Kick off the poll loop only when this is the first subscriber AND
       // the match is still running.
       if (!loop.timer && !loop.finished && initial.status !== "FT") {
-        loop.timer = setTimeout(() => pollOnce(slug), POLL_MS);
+        loop.timer = setTimeout(() => pollOnce(slug), pollMsFor(initial.status));
       }
 
       const cleanup = () => {

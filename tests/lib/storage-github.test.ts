@@ -60,4 +60,17 @@ describe("GitHub document store", () => {
     await store.del("blog:post:x");
     expect(requests.some((r) => r.method === "DELETE")).toBe(true);
   });
+
+  it("caches a failing key briefly instead of calling GitHub on every read", async () => {
+    vi.stubEnv("GITHUB_BLOG_TOKEN", "test-token");
+    vi.stubEnv("GITHUB_BLOG_REPO", "owner/repo");
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(json({}, 403));
+
+    const key = "blog:post:outage-403";
+    await expect(githubDocStore().get(key)).rejects.toThrow(/HTTP 403/);
+    await expect(githubDocStore().get(key)).rejects.toThrow(/HTTP 403/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

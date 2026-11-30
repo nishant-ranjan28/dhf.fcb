@@ -30,7 +30,13 @@ export function LiveScoreClient({ initial }: { initial: Match }) {
           // silent — next tick will retry
         }
       };
-      const interval = setInterval(tick, 30_000);
+      // SSE is the primary channel. The fallback only runs when EventSource
+      // is closed; match the server's adaptive cadence so we don't wake a
+      // function every 30s for data whose upstream TTL is already 60s.
+      const interval = setInterval(
+        tick,
+        match.status === "LIVE" || match.status === "HT" ? 60_000 : 120_000,
+      );
       return () => clearInterval(interval);
     };
 

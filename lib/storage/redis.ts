@@ -12,6 +12,9 @@ import { makeRedisShim } from "./redis-shim";
 export type { Redis };
 
 let githubClient: ReturnType<typeof makeRedisShim> | null = null;
+// Every store creates its own resilient client, but the log line is the same
+// incident. Warn once per isolate instead of once per store/request.
+let failoverWarned = false;
 
 function github(): ReturnType<typeof makeRedisShim> {
   if (!githubClient) githubClient = makeRedisShim(githubDocStore());
@@ -34,13 +37,16 @@ export function resilient(
             return await (value as (...a: unknown[]) => unknown).apply(target, args);
           } catch (error) {
             failedOver = true;
-            console.warn(
-              JSON.stringify({
-                kind: "storage-failover",
-                reason: error instanceof Error ? error.message : String(error),
-                backend: "github",
-              }),
-            );
+            if (!failoverWarned) {
+              failoverWarned = true;
+              console.warn(
+                JSON.stringify({
+                  kind: "storage-failover",
+                  reason: error instanceof Error ? error.message : String(error),
+                  backend: "github",
+                }),
+              );
+            }
           }
         }
         const fallback = (fallbackClient as unknown as Record<string, unknown>)[
