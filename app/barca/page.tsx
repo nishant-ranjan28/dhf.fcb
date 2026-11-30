@@ -8,7 +8,9 @@ import { AdSlot } from "@/components/AdSlot";
 import { getMatchesByCompetition } from "@/lib/football";
 import { listNews } from "@/lib/news";
 
-export const revalidate = 60;
+// ISR revalidation raised from 60s → 300s (audit fix: was a major driver of
+// ISR writes / function invocations / Fluid Active CPU on the Hobby plan).
+export const revalidate = 300;
 
 export const metadata = {
   title: "FC Barcelona — News, fixtures & live scores",

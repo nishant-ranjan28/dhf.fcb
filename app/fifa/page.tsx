@@ -13,7 +13,9 @@ import { computeStandings } from "@/lib/standings";
 import { highlightsStore } from "@/lib/highlights/store";
 import { FEATURED_PLAYERS } from "@/data/fifa-featured";
 
-export const revalidate = 60;
+// ISR revalidation raised from 60s → 300s (audit fix: was a major driver of
+// ISR writes / function invocations / Fluid Active CPU on the Hobby plan).
+export const revalidate = 300;
 
 export const metadata = {
   title: "FIFA World Cup — Live scores, fixtures & news",

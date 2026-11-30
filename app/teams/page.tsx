@@ -2,7 +2,9 @@ import { TeamsBrowser } from "@/components/TeamsBrowser";
 import { getAllMatches } from "@/lib/football";
 import { followableTeams } from "@/lib/follows";
 
-export const revalidate = 300;
+// ISR revalidation raised from 300s → 600s (audit fix: was a major driver of
+// ISR writes / function invocations / Fluid Active CPU on the Hobby plan).
+export const revalidate = 600;
 
 export const metadata = {
   title: "Follow teams",
