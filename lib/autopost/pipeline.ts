@@ -1,6 +1,7 @@
 import type { NewsPost } from "@/lib/types";
 import { env } from "@/lib/env";
 import { blogStore } from "@/lib/blog/store";
+import { flushGithubBatch } from "@/lib/storage/github";
 import { autopostState } from "./state";
 import { selectNewsItem, extractEntities } from "./select";
 import { fetchOgImage } from "./og";
@@ -200,6 +201,9 @@ export async function runPipeline(deps: PipelineDeps): Promise<PipelineResult> {
   });
   await state.recordPublish({ provider: draft.provider });
   await state.recordEntities(selected.entities);
+  // Commit the post and its bookkeeping now. Announce can be slow or hang, and
+  // a published article must never depend on it. No-op outside a batch.
+  await flushGithubBatch();
 
   // 5. Announce (best-effort)
   const announces = await deps.announceFn(post, deps.siteUrl);

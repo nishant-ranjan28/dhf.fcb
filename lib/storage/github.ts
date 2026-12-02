@@ -11,6 +11,7 @@
 // exhaust the quota and block real deploys. Keep multi-key flows batched into
 // one commit rather than one per key.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 
 const API_ROOT = "https://api.github.com";
@@ -79,12 +80,12 @@ function cacheKey(key: string): string {
   return key;
 }
 
-async function api<T>(
+async function ghApi<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<{ status: number; body: T }> {
   const { token, repo } = credentials();
-  const url = `${API_ROOT}/repos/${repo}/contents/${path}`;
+  const url = `${API_ROOT}/repos/${repo}/${path}`;
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -104,10 +105,237 @@ async function api<T>(
   };
 }
 
+async function api<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<{ status: number; body: T }> {
+  return ghApi<T>(`contents/${path}`, init);
+}
+
+/** One queued document write inside a batch. */
+type BatchEntry =
+  | { kind: "set"; key: string; path: string; content: string; doc: StoredDoc }
+  | { kind: "delete"; key: string; path: string };
+
+const batchScope = new AsyncLocalStorage<Map<string, BatchEntry>>();
+
+/**
+ * Coalesce every store write made inside `fn` into one commit.
+ *
+ * Each commit on the production branch is a created deployment, and Hobby
+ * allows 100 of those per day. A single publish writes ~10 keys, so committing
+ * per key burns the deploy quota fast enough to block real releases.
+ */
+export function withGithubBatch<T>(fn: () => Promise<T>): Promise<T> {
+  const entries = new Map<string, BatchEntry>();
+  return batchScope.run(entries, async () => {
+    try {
+      return await fn();
+    } finally {
+      try {
+        await commitBatch(entries);
+      } catch (error) {
+        // A failed final flush must not mask the caller's real error.
+        console.error(
+          JSON.stringify({
+            kind: "github-store-batch",
+            flush: "failed",
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+      }
+    }
+  });
+}
+
+/**
+ * Commit whatever is queued so far without leaving the batch. Use before slow,
+ * best-effort work (social announce) so an early return cannot drop the docs
+ * that were already written.
+ */
+export async function flushGithubBatch(): Promise<void> {
+  const entries = batchScope.getStore();
+  if (entries) await commitBatch(entries);
+}
+
+const MAX_BATCH_ATTEMPTS = 3;
+
+async function commitBatch(entries: Map<string, BatchEntry>): Promise<void> {
+  if (entries.size === 0) return;
+  const queued = [...entries.values()];
+  entries.clear();
+  if (queued.length === 1) {
+    const [only] = queued;
+    if (only.kind === "set") {
+      await directSet(only.key, only.doc);
+    } else {
+      await directDel(only.key);
+    }
+    return;
+  }
+
+  try {
+    await commitViaGitData(queued);
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        kind: "github-store-batch",
+        fallback: "per-key",
+        keys: queued.length,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    for (const entry of queued) {
+      if (entry.kind === "set") await directSet(entry.key, entry.doc);
+      else await directDel(entry.key);
+    }
+  }
+}
+
+async function commitViaGitData(queued: BatchEntry[]): Promise<void> {
+  const branch = "main";
+  const message = `store: update ${queued
+    .slice(0, 3)
+    .map((entry) => entry.key)
+    .join(", ")}${queued.length > 3 ? ` +${queued.length - 3} more` : ""}`;
+
+  for (let attempt = 0; attempt < MAX_BATCH_ATTEMPTS; attempt++) {
+    const ref = await ghApi<{ object?: { sha?: string } }>(`git/ref/heads/${branch}`);
+    const headSha = ref.body?.object?.sha;
+    if (ref.status !== 200 || !headSha) {
+      throw new Error(`GitHub batch read failed: HTTP ${ref.status}`);
+    }
+    const head = await ghApi<{ tree?: { sha?: string } }>(`git/commits/${headSha}`);
+    const baseTree = head.body?.tree?.sha;
+    if (head.status !== 200 || !baseTree) {
+      throw new Error(`GitHub batch commit read failed: HTTP ${head.status}`);
+    }
+
+    const tree: {
+      path: string;
+      mode: "100644";
+      type: "blob";
+      sha: string | null;
+    }[] = [];
+    for (const entry of queued) {
+      if (entry.kind === "delete") {
+        tree.push({ path: entry.path, mode: "100644", type: "blob", sha: null });
+        continue;
+      }
+      const blob = await ghApi<{ sha?: string }>("git/blobs", {
+        method: "POST",
+        body: JSON.stringify({ content: entry.content, encoding: "base64" }),
+      });
+      if (blob.status !== 201 || !blob.body?.sha) {
+        throw new Error(`GitHub batch blob failed: HTTP ${blob.status}`);
+      }
+      tree.push({ path: entry.path, mode: "100644", type: "blob", sha: blob.body.sha });
+    }
+
+    const newTree = await ghApi<{ sha?: string }>("git/trees", {
+      method: "POST",
+      body: JSON.stringify({ base_tree: baseTree, tree }),
+    });
+    if (newTree.status !== 201 || !newTree.body?.sha) {
+      throw new Error(`GitHub batch tree failed: HTTP ${newTree.status}`);
+    }
+
+    const commit = await ghApi<{ sha?: string }>("git/commits", {
+      method: "POST",
+      body: JSON.stringify({
+        message,
+        tree: newTree.body.sha,
+        parents: [headSha],
+      }),
+    });
+    if (commit.status !== 201 || !commit.body?.sha) {
+      throw new Error(`GitHub batch commit failed: HTTP ${commit.status}`);
+    }
+
+    const update = await ghApi(`git/refs/heads/${branch}`, {
+      method: "PATCH",
+      body: JSON.stringify({ sha: commit.body.sha }),
+    });
+    if (update.status === 200) {
+      for (const entry of queued) {
+        if (entry.kind === "set") {
+          cache.set(cacheKey(entry.key), { doc: entry.doc, at: Date.now() });
+        } else {
+          cache.delete(cacheKey(entry.key));
+        }
+        failureCache.delete(cacheKey(entry.key));
+      }
+      return;
+    }
+    if (update.status !== 409 && update.status !== 422) {
+      throw new Error(`GitHub batch ref update failed: HTTP ${update.status}`);
+    }
+    // Another commit landed between our read and write: rebuild on the new head.
+  }
+  throw new Error("GitHub batch ref update conflicted");
+}
+
+/** Single-document write, bypassing any active batch. */
+async function directSet<T>(key: string, doc: StoredDoc<T>): Promise<void> {
+  const path = docPath(key);
+  const encoded = Buffer.from(JSON.stringify(doc), "utf8").toString("base64");
+  const branch = "main";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = await api<ContentResponse>(`${path}?ref=${branch}`);
+    const sha = current.status === 200 ? current.body?.sha : undefined;
+    const res = await api<ContentResponse>(path, {
+      method: "PUT",
+      body: JSON.stringify({
+        message: `store: update ${key}`,
+        content: encoded,
+        branch,
+        ...(sha ? { sha } : {}),
+      }),
+    });
+    if (res.status === 200 || res.status === 201) {
+      cache.set(cacheKey(key), { doc: doc as StoredDoc, at: Date.now() });
+      failureCache.delete(cacheKey(key));
+      return;
+    }
+    if (res.status !== 409 && res.status !== 422) {
+      throw new Error(`GitHub store write failed for ${key}: HTTP ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`);
+    }
+  }
+  throw new Error(`GitHub store write conflict for ${key}`);
+}
+
+/** Single-document delete, bypassing any active batch. */
+async function directDel(key: string): Promise<void> {
+  const path = docPath(key);
+  const current = await api<ContentResponse>(`${path}?ref=main`);
+  cache.delete(cacheKey(key));
+  if (current.status === 404) return;
+  if (current.status !== 200 || !current.body?.sha) {
+    throw new Error(`GitHub store delete failed for ${key}: HTTP ${current.status}`);
+  }
+  const res = await api<ContentResponse>(path, {
+    method: "DELETE",
+    body: JSON.stringify({
+      message: `store: delete ${key}`,
+      sha: current.body.sha,
+      branch: "main",
+    }),
+  });
+  if (res.status !== 200) {
+    throw new Error(`GitHub store delete failed for ${key}: HTTP ${res.status}`);
+  }
+}
+
 /** Make a GitHub Contents store scoped to this app's repo and token. */
 export function githubDocStore(): GithubDocStore {
   return {
     async get<T>(key: string): Promise<StoredDoc<T> | null> {
+      const pending = batchScope.getStore()?.get(docPath(key));
+      if (pending) {
+        if (pending.kind === "delete") return null;
+        const doc = pending.doc as StoredDoc<T>;
+        return doc.expiresAt && doc.expiresAt <= Date.now() ? null : doc;
+      }
       const ck = cacheKey(key);
       const failure = failureCache.get(ck);
       if (failure && Date.now() - failure.at < FAILURE_CACHE_TTL_MS) {
@@ -143,52 +371,32 @@ export function githubDocStore(): GithubDocStore {
     },
 
     async set<T>(key: string, doc: StoredDoc<T>): Promise<void> {
-      const path = docPath(key);
-      const encoded = Buffer.from(JSON.stringify(doc), "utf8").toString("base64");
-      const branch = "main";
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const current = await api<ContentResponse>(`${path}?ref=${branch}`);
-        const sha = current.status === 200 ? current.body?.sha : undefined;
-        const res = await api<ContentResponse>(path, {
-          method: "PUT",
-          body: JSON.stringify({
-            message: `store: update ${key}`,
-            content: encoded,
-            branch,
-            ...(sha ? { sha } : {}),
-          }),
+      const entries = batchScope.getStore();
+      if (entries) {
+        const path = docPath(key);
+        entries.set(path, {
+          kind: "set",
+          key,
+          path,
+          content: Buffer.from(JSON.stringify(doc), "utf8").toString("base64"),
+          doc: doc as StoredDoc,
         });
-        if (res.status === 200 || res.status === 201) {
-          cache.set(cacheKey(key), { doc: doc as StoredDoc, at: Date.now() });
-          failureCache.delete(cacheKey(key));
-          return;
-        }
-        if (res.status !== 409 && res.status !== 422) {
-          throw new Error(`GitHub store write failed for ${key}: HTTP ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`);
-        }
+        cache.set(cacheKey(key), { doc: doc as StoredDoc, at: Date.now() });
+        failureCache.delete(cacheKey(key));
+        return;
       }
-      throw new Error(`GitHub store write conflict for ${key}`);
+      await directSet(key, doc);
     },
 
     async del(key: string): Promise<void> {
-      const path = docPath(key);
-      const current = await api<ContentResponse>(`${path}?ref=main`);
-      cache.delete(cacheKey(key));
-      if (current.status === 404) return;
-      if (current.status !== 200 || !current.body?.sha) {
-        throw new Error(`GitHub store delete failed for ${key}: HTTP ${current.status}`);
+      const entries = batchScope.getStore();
+      if (entries) {
+        const path = docPath(key);
+        entries.set(path, { kind: "delete", key, path });
+        cache.delete(cacheKey(key));
+        return;
       }
-      const res = await api<ContentResponse>(path, {
-        method: "DELETE",
-        body: JSON.stringify({
-          message: `store: delete ${key}`,
-          sha: current.body.sha,
-          branch: "main",
-        }),
-      });
-      if (res.status !== 200) {
-        throw new Error(`GitHub store delete failed for ${key}: HTTP ${res.status}`);
-      }
+      await directDel(key);
     },
 
     async keys(): Promise<string[]> {

@@ -8,6 +8,7 @@ import { generateDraft } from "@/lib/autopost/generate";
 import { announce } from "@/lib/autopost/announce";
 import { autopostState, type LastRunRecord } from "@/lib/autopost/state";
 import type { PipelineResult } from "@/lib/autopost/types";
+import { withGithubBatch } from "@/lib/storage/github";
 
 export const maxDuration = 90;
 
@@ -31,6 +32,14 @@ export async function POST(req: Request) {
 /** The actual pipeline. Kept separate from POST so unit tests can await it
  *  directly without a Next request scope (where `after()` is unavailable). */
 export async function runAutopost(): Promise<PipelineResult> {
+  // A publish touches ~10 store keys. Committing each one separately creates a
+  // GitHub commit — and therefore a Vercel deployment — per key, which exhausts
+  // the Hobby 100-deployments/day quota and blocks real releases. Coalesce the
+  // run's writes into a couple of commits instead.
+  return withGithubBatch(runAutopostOnce);
+}
+
+async function runAutopostOnce(): Promise<PipelineResult> {
   const started = Date.now();
   try {
     const result = await runPipeline({
