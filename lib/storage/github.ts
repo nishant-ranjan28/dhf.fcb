@@ -4,6 +4,12 @@
 // It is deliberately boring: one JSON document per key, committed to this
 // repo on every write. A free GitHub repo has no monthly bandwidth wall, and
 // the site already has a token for the Reels workflows.
+//
+// Cost note: every write becomes a commit on `main`, and every commit on the
+// production branch is a *created deployment*. Hobby allows 100 deployments
+// per day, so a pipeline that writes ~10 keys per hourly run (~240/day) will
+// exhaust the quota and block real deploys. Keep multi-key flows batched into
+// one commit rather than one per key.
 
 import { createHash } from "node:crypto";
 
